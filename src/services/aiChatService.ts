@@ -978,35 +978,53 @@ function buildFilters(entities: QueryEntities): Record<string, any> {
 
 async function fetchAllEnforcementsPaginated(
   includeEmbeddings: boolean,
-  serverRegulator?: string
+  filters?: Record<string, any>
 ): Promise<any[]> {
-  const convex = getConvexClient();
+  let offset = 0;
   const all: any[] = [];
-  let cursor: string | undefined;
+  const convex = getConvexClient();
 
   // When scoped to a single regulator the dataset is much smaller, so larger
   // batches are safe. For unscoped (full-table) scans use small batches because
   // documents can contain large enforcementNoticeData fields and Convex counts
   // every byte read from storage against its 16 MB per-execution limit.
-  const batchSize = serverRegulator
-    ? includeEmbeddings
-      ? 50
-      : 200
-    : includeEmbeddings
-      ? 20
-      : 50;
+  const batchSize = includeEmbeddings ? 50: 200;
+
+  const toArray = (value: unknown) =>
+    Array.isArray(value) ? value : value == null ? [] : [value];
 
   while (true) {
+    const regulatorName = toArray(filters?.regulatorName);
+
     const result: any = await convex.query(
-      'enforcements:getAllEnforcementsForBatch' as any,
+      'enforcements:getAllEnforcements' as any,
       {
-        cursor,
+        offset,
         limit: batchSize,
-        ...(serverRegulator ? { regulatorName: serverRegulator } : {}),
+
+        subjectName: toArray(filters?.subjectName),
+        regulatorName,
+        month: toArray(filters?.month),
+        year: toArray(filters?.year),
+        violationTypes: toArray(filters?.violationTypes),
+        jurisdiction: toArray(filters?.jurisdiction),
+        sector: toArray(filters?.sector),
+        field: toArray(filters?.field),
+        enforcementActionType: toArray(filters?.enforcementActionType),
+        underAppeal: filters?.underAppeal ?? "",
+
+        currency: filters?.currency,
+        minFineAmount: filters?.minFineAmount,
+        maxFineAmount: filters?.maxFineAmount,
+        dateFrom: filters?.dateFrom,
+        dateTo: filters?.dateTo,
+        search: filters?.search,
       }
     );
 
-    const items: any[] = result.items ?? [];
+    const items: any[] = result.enforcements ?? [];
+    if (items.length === 0) break;
+
     if (!includeEmbeddings) {
       for (const {
         summaryEmbedding: _se,
@@ -1023,14 +1041,19 @@ async function fetchAllEnforcementsPaginated(
       }
     }
 
-    if (!result.hasMore || items.length === 0) break;
-    cursor = result.nextCursor;
+    if (items.length < batchSize) break;
+    offset += items.length;
+
+    if (typeof result.total === 'number' && offset >= result.total) {
+      break;
+    }
   }
 
   logger.debug(
-    { count: all.length, includeEmbeddings, serverRegulator },
+    { count: all.length, includeEmbeddings },
     '[aiChatService] Fetched enforcements'
   );
+
   return all;
 }
 
@@ -1435,11 +1458,6 @@ async function retrieveEnforcements(
   // If the query targets a single regulator, push that filter to Convex so it
   // uses the by_regulator index and reads only that regulator's documents.
   // This is the primary guard against Convex's 16 MB per-execution read limit.
-  const serverRegulator =
-    typeof filters.regulatorName === 'string'
-      ? filters.regulatorName
-      : undefined;
-
   const results: RetrievalResults = {
     aggregations: null,
     semantic_results: [],
@@ -1449,7 +1467,9 @@ async function retrieveEnforcements(
   };
 
   if (needsAggregation) {
-    const allLite = await fetchAllEnforcementsPaginated(false, serverRegulator);
+    const allLite = await fetchAllEnforcementsPaginated(
+      false,
+      filters);
     results.aggregations = executeAggregation(allLite, filters, queryParams);
     results.total_count = results.aggregations.count;
 
@@ -1468,7 +1488,7 @@ async function retrieveEnforcements(
   if (needsSemantic) {
     const allWithEmbed = await fetchAllEnforcementsPaginated(
       true,
-      serverRegulator
+      filters
     );
     results.semantic_results = await executeSemanticSearch(
       queryParams.original_query ?? '',
@@ -1484,7 +1504,7 @@ async function retrieveEnforcements(
   if (!needsAggregation && !needsSemantic) {
     const source = results.top_records.length
       ? results.top_records
-      : await fetchAllEnforcementsPaginated(false, serverRegulator);
+      : await fetchAllEnforcementsPaginated(false, filters);
     results.exact_matches = filterRecordsManually(source, filters).slice(0, 5);
     results.total_count = results.exact_matches.length;
   }
