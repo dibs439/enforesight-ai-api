@@ -134,49 +134,107 @@ export const getAllEnforcements = query({
   args: {
     offset: v.optional(v.number()),
     limit: v.optional(v.number()),
+
     // Filter options
-    regulator: v.optional(v.string()),
-    field: v.optional(v.string()),
-    jurisdiction: v.optional(v.string()),
-    sector: v.optional(v.string()),
-    actionType: v.optional(v.string()),
-    violationType: v.optional(v.string()),
+    subjectName: v.array(v.string()),
+    regulatorName: v.array(v.string()),
+    month: v.array(
+      v.union(
+        v.literal(1), v.literal(2), v.literal(3), v.literal(4),
+        v.literal(5), v.literal(6), v.literal(7), v.literal(8),
+        v.literal(9), v.literal(10), v.literal(11), v.literal(12)
+      )
+    ),
+    year: v.array(v.number()),
+    violationTypes: v.array(v.string()),
+    jurisdiction: v.array(v.string()),
+    sector: v.array(v.string()),
+    field: v.array(v.string()),
+    enforcementActionType: v.array(v.string()),
+    underAppeal: v.union(
+      v.literal(""),
+      v.literal("true"),
+      v.literal("false")
+    ),
+
+    // Existing optional filters
     currency: v.optional(v.string()),
     minFineAmount: v.optional(v.number()),
     maxFineAmount: v.optional(v.number()),
     dateFrom: v.optional(v.string()),
     dateTo: v.optional(v.string()),
-    search: v.optional(v.string()), // Search in subjectName and enforcementNoticeData
+    search: v.optional(v.string()),
   },
-  handler: async (ctx, args) => {
-    const offset = args.offset ?? 0;
-    const limit = args.limit ?? 20;
 
-    // Use paginated approach to avoid 16MB limit
-    // Apply regulator filter at index level to avoid loading too much data
+  handler: async (ctx, args) => {
     const batchSize = 100;
-    let allFilteredEnforcements: any[] = [];
-    let cursor: string | null = null;
+    const offset = args.offset ?? null;
+    const limit = args.limit ?? null;
+
     let hasMore = true;
+    let cursor: string | null = null;
+    let allFilteredEnforcements: any[] = [];
+
+    const asArray = (value: unknown) =>
+      Array.isArray(value) ? value : value == null ? [] : [value];
+
+    const matchesAny = (recordValue: unknown, selectedValues: unknown[]) => {
+      if (!selectedValues || selectedValues.length === 0) return true;
+      const recordValues = asArray(recordValue).map((v) => String(v));
+      return selectedValues.some((selected) =>
+        recordValues.includes(String(selected))
+      );
+    };
+
+    const getRecordMonthYear = (e: any) => {
+      // Prefer explicit fields if they exist; otherwise derive from dateOfAction.
+      const explicitMonth = typeof e.month === "number" ? e.month : undefined;
+      const explicitYear = typeof e.year === "number" ? e.year : undefined;
+
+      if (explicitMonth !== undefined || explicitYear !== undefined) {
+        return {
+          month: explicitMonth,
+          year: explicitYear,
+        };
+      }
+
+      if (!e.dateOfAction) {
+        return { month: undefined, year: undefined };
+      }
+
+      const d = new Date(e.dateOfAction);
+      if (Number.isNaN(d.getTime())) {
+        return { month: undefined, year: undefined };
+      }
+
+      return {
+        month: d.getUTCMonth() + 1,
+        year: d.getUTCFullYear(),
+      };
+    };
 
     while (hasMore) {
-      let queryObj = ctx.db.query('enforcements').withIndex('by_regulator');
+      let queryObj = ctx.db.query("enforcements").withIndex("by_regulator");
 
-      // CRITICAL FIX: Apply regulator filter at index level if specified
-      if (args.regulator) {
-        queryObj = queryObj.filter(q =>
-          q.eq(q.field('regulatorName'), args.regulator)
+      // Optional index-level narrowing for regulatorName
+      if (args.regulatorName.length > 0) {
+        queryObj = queryObj.filter((q) =>
+          q.or(
+            ...args.regulatorName.map((name) =>
+              q.eq(q.field("regulatorName"), name)
+            )
+          )
         );
       }
 
       if (cursor) {
-        const [cursorRegulator, cursorId] = cursor.split('|');
-        queryObj = queryObj.filter(q =>
+        const [cursorRegulator, cursorId] = cursor.split("|");
+        queryObj = queryObj.filter((q) =>
           q.or(
-            q.gt(q.field('regulatorName'), cursorRegulator),
+            q.gt(q.field("regulatorName"), cursorRegulator),
             q.and(
-              q.eq(q.field('regulatorName'), cursorRegulator),
-              q.gt(q.field('_id'), cursorId as any)
+              q.eq(q.field("regulatorName"), cursorRegulator),
+              q.gt(q.field("_id"), cursorId as any)
             )
           )
         );
@@ -188,63 +246,69 @@ export const getAllEnforcements = query({
 
       if (items.length === 0) break;
 
-      // Apply filters to this batch
-      const filteredBatch = items.filter(e => {
-        // Exact match filters (regulator already filtered at index level)
-        if (args.jurisdiction && e.jurisdiction !== args.jurisdiction)
+      const filteredBatch = items.filter((e: any) => {
+        // String / exact-match filters
+        if (!matchesAny(e.subjectName, args.subjectName)) return false;
+        if (!matchesAny(e.regulatorName, args.regulatorName)) return false;
+        if (!matchesAny(e.jurisdiction, args.jurisdiction)) return false;
+        if (!matchesAny(e.sector, args.sector)) return false;
+        if (!matchesAny(e.field, args.field)) return false;
+        if (!matchesAny(e.violationTypes, args.violationTypes)) return false;
+        if (!matchesAny(e.enforcementActionType, args.enforcementActionType))
           return false;
-        if (args.sector && e.sector !== args.sector) return false;
+
+        // Month / year filters
+        const { month, year } = getRecordMonthYear(e);
+        if (args.month.length > 0 && (month === undefined || !args.month.includes(month as any))) {
+          return false;
+        }
+        if (args.year.length > 0 && (year === undefined || !args.year.includes(year as any))) {
+          return false;
+        }
+
+        // Under appeal filter
+        if (args.underAppeal !== "") {
+          const expected = args.underAppeal === "true";
+          const actual =
+            typeof e.underAppeal === "boolean"
+              ? e.underAppeal
+              : String(e.underAppeal) === "true";
+
+          if (actual !== expected) return false;
+        }
+
+        // Existing optional filters
         if (args.currency && e.currency !== args.currency) return false;
-        if (args.field && e.field !== args.field) return false;
 
-        // Array field filters
-        if (args.actionType) {
-          const actionTypes = Array.isArray(e.enforcementActionType)
-            ? e.enforcementActionType
-            : e.enforcementActionType
-              ? [e.enforcementActionType]
-              : [];
-          if (!actionTypes.includes(args.actionType)) return false;
-        }
-
-        if (args.violationType) {
-          const violationTypes = Array.isArray(e.violationTypes)
-            ? e.violationTypes
-            : e.violationTypes
-              ? [e.violationTypes]
-              : [];
-          if (!violationTypes.includes(args.violationType)) return false;
-        }
-
-        // Fine amount range filter
         if (
           args.minFineAmount !== undefined &&
           (e.fineAmount ?? 0) < args.minFineAmount
-        )
+        ) {
           return false;
+        }
+
         if (
           args.maxFineAmount !== undefined &&
           (e.fineAmount ?? 0) > args.maxFineAmount
-        )
+        ) {
           return false;
+        }
 
-        // Date range filter
-        if (
-          args.dateFrom &&
-          (!e.dateOfAction || e.dateOfAction < args.dateFrom)
-        )
+        if (args.dateFrom && (!e.dateOfAction || e.dateOfAction < args.dateFrom)) {
           return false;
-        if (args.dateTo && (!e.dateOfAction || e.dateOfAction > args.dateTo))
-          return false;
+        }
 
-        // Search filter
+        if (args.dateTo && (!e.dateOfAction || e.dateOfAction > args.dateTo)) {
+          return false;
+        }
+
         if (args.search) {
           const searchLower = args.search.toLowerCase();
           const subjectMatch =
             e.subjectName?.toLowerCase().includes(searchLower) || false;
           const noticeMatch =
-            e.enforcementNoticeData?.toLowerCase().includes(searchLower) ||
-            false;
+            e.enforcementNoticeData?.toLowerCase().includes(searchLower) || false;
+
           if (!subjectMatch && !noticeMatch) return false;
         }
 
@@ -253,11 +317,6 @@ export const getAllEnforcements = query({
 
       allFilteredEnforcements.push(...filteredBatch);
 
-      // If we have enough results for the requested page, we can stop early
-      if (allFilteredEnforcements.length >= offset + limit) {
-        break;
-      }
-
       if (hasMore && items.length > 0) {
         const lastItem = items[items.length - 1];
         cursor = `${lastItem.regulatorName}|${String(lastItem._id)}`;
@@ -265,7 +324,10 @@ export const getAllEnforcements = query({
     }
 
     const total = allFilteredEnforcements.length;
-    const enforcements = allFilteredEnforcements.slice(offset, offset + limit);
+    const enforcements =
+      offset === null && limit === null
+        ? allFilteredEnforcements
+        : allFilteredEnforcements.slice(offset ?? 0, (offset ?? 0) + (limit ?? total));
 
     return {
       enforcements,
