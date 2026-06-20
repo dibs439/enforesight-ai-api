@@ -167,9 +167,18 @@ export const getAllEnforcements = query({
   },
 
   handler: async (ctx, args) => {
-    const batchSize = 100;
+    const batchSize = 40;
     const offset = args.offset ?? null;
     const limit = args.limit ?? null;
+
+    // Prevent unbounded full-table scans in a single Convex execution which
+    // will exceed the 16MB byte-read limit. Require callers to provide
+    // `offset`/`limit` or to use a cursor-based paginated API instead.
+    if (offset === null && limit === null) {
+      throw new Error(
+        'Refusing full table scan: provide `offset` and `limit`, or use `listEnforcementsPaginated` or `getAllEnforcementsForBatch`.'
+      );
+    }
 
     let hasMore = true;
     let cursor: string | null = null;
@@ -187,77 +196,65 @@ export const getAllEnforcements = query({
     };
 
     const getRecordMonthYear = (e: any) => {
-      // Prefer explicit fields if they exist; otherwise derive from dateOfAction.
-      const explicitMonth = typeof e.month === "number" ? e.month : undefined;
-      const explicitYear = typeof e.year === "number" ? e.year : undefined;
+      const explicitMonth = typeof e.month === 'number' ? e.month : undefined;
+      const explicitYear = typeof e.year === 'number' ? e.year : undefined;
 
       if (explicitMonth !== undefined || explicitYear !== undefined) {
-        return {
-          month: explicitMonth,
-          year: explicitYear,
-        };
+        return { month: explicitMonth, year: explicitYear };
       }
 
-      if (!e.dateOfAction) {
-        return { month: undefined, year: undefined };
-      }
+      if (!e.dateOfAction) return { month: undefined, year: undefined };
 
       const d = new Date(e.dateOfAction);
-      if (Number.isNaN(d.getTime())) {
-        return { month: undefined, year: undefined };
-      }
+      if (Number.isNaN(d.getTime())) return { month: undefined, year: undefined };
 
-      return {
-        month: d.getUTCMonth() + 1,
-        year: d.getUTCFullYear(),
-      };
+      return { month: d.getUTCMonth() + 1, year: d.getUTCFullYear() };
     };
 
-    while (hasMore) {
-      let queryObj = ctx.db.query("enforcements").withIndex("by_regulator");
+    const targetEnd = (offset ?? 0) + (limit ?? Number.POSITIVE_INFINITY);
+
+    while (hasMore && allFilteredEnforcements.length < targetEnd) {
+      let queryObj = ctx.db.query('enforcements').withIndex('by_regulator');
 
       // Optional index-level narrowing for regulatorName
       if (args.regulatorName.length > 0) {
         queryObj = queryObj.filter((q) =>
           q.or(
             ...args.regulatorName.map((name) =>
-              q.eq(q.field("regulatorName"), name)
+              q.eq(q.field('regulatorName'), name)
             )
           )
         );
       }
 
       if (cursor) {
-        const [cursorRegulator, cursorId] = cursor.split("|");
+        const [cursorRegulator, cursorId] = cursor.split('|');
         queryObj = queryObj.filter((q) =>
           q.or(
-            q.gt(q.field("regulatorName"), cursorRegulator),
+            q.gt(q.field('regulatorName'), cursorRegulator),
             q.and(
-              q.eq(q.field("regulatorName"), cursorRegulator),
-              q.gt(q.field("_id"), cursorId as any)
+              q.eq(q.field('regulatorName'), cursorRegulator),
+              q.gt(q.field('_id'), cursorId as any)
             )
           )
         );
       }
 
-      const records = await queryObj.take(batchSize + 1);
+      const records = await queryObj.take(batchSize);
       hasMore = records.length > batchSize;
       const items = records.slice(0, batchSize);
 
       if (items.length === 0) break;
 
       const filteredBatch = items.filter((e: any) => {
-        // String / exact-match filters
         if (!matchesAny(e.subjectName, args.subjectName)) return false;
         if (!matchesAny(e.regulatorName, args.regulatorName)) return false;
         if (!matchesAny(e.jurisdiction, args.jurisdiction)) return false;
         if (!matchesAny(e.sector, args.sector)) return false;
         if (!matchesAny(e.field, args.field)) return false;
         if (!matchesAny(e.violationTypes, args.violationTypes)) return false;
-        if (!matchesAny(e.enforcementActionType, args.enforcementActionType))
-          return false;
+        if (!matchesAny(e.enforcementActionType, args.enforcementActionType)) return false;
 
-        // Month / year filters
         const { month, year } = getRecordMonthYear(e);
         if (args.month.length > 0 && (month === undefined || !args.month.includes(month as any))) {
           return false;
@@ -266,49 +263,30 @@ export const getAllEnforcements = query({
           return false;
         }
 
-        // Under appeal filter
-        if (args.underAppeal !== "") {
-          const expected = args.underAppeal === "true";
+        if (args.underAppeal !== '') {
+          const expected = args.underAppeal === 'true';
           const actual =
-            typeof e.underAppeal === "boolean"
-              ? e.underAppeal
-              : String(e.underAppeal) === "true";
-
+            typeof e.underAppeal === 'boolean' ? e.underAppeal : String(e.underAppeal) === 'true';
           if (actual !== expected) return false;
         }
 
-        // Existing optional filters
         if (args.currency && e.currency !== args.currency) return false;
 
-        if (
-          args.minFineAmount !== undefined &&
-          (e.fineAmount ?? 0) < args.minFineAmount
-        ) {
+        if (args.minFineAmount !== undefined && (e.fineAmount ?? 0) < args.minFineAmount) {
           return false;
         }
 
-        if (
-          args.maxFineAmount !== undefined &&
-          (e.fineAmount ?? 0) > args.maxFineAmount
-        ) {
+        if (args.maxFineAmount !== undefined && (e.fineAmount ?? 0) > args.maxFineAmount) {
           return false;
         }
 
-        if (args.dateFrom && (!e.dateOfAction || e.dateOfAction < args.dateFrom)) {
-          return false;
-        }
-
-        if (args.dateTo && (!e.dateOfAction || e.dateOfAction > args.dateTo)) {
-          return false;
-        }
+        if (args.dateFrom && (!e.dateOfAction || e.dateOfAction < args.dateFrom)) return false;
+        if (args.dateTo && (!e.dateOfAction || e.dateOfAction > args.dateTo)) return false;
 
         if (args.search) {
           const searchLower = args.search.toLowerCase();
-          const subjectMatch =
-            e.subjectName?.toLowerCase().includes(searchLower) || false;
-          const noticeMatch =
-            e.enforcementNoticeData?.toLowerCase().includes(searchLower) || false;
-
+          const subjectMatch = e.subjectName?.toLowerCase().includes(searchLower) || false;
+          const noticeMatch = e.enforcementNoticeData?.toLowerCase().includes(searchLower) || false;
           if (!subjectMatch && !noticeMatch) return false;
         }
 
@@ -324,15 +302,9 @@ export const getAllEnforcements = query({
     }
 
     const total = allFilteredEnforcements.length;
-    const enforcements =
-      offset === null && limit === null
-        ? allFilteredEnforcements
-        : allFilteredEnforcements.slice(offset ?? 0, (offset ?? 0) + (limit ?? total));
+    const enforcements = allFilteredEnforcements.slice(offset ?? 0, (offset ?? 0) + (limit ?? total));
 
-    return {
-      enforcements,
-      total,
-    };
+    return { enforcements, total };
   },
 });
 

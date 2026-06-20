@@ -589,61 +589,12 @@ function detectNonFineOnly(query: string): boolean {
 
 export async function classifyQuery(query: string): Promise<QueryParams> {
   const openai = getOpenAI();
-  const convex = getConvexClient();
+  // const convex = getConvexClient();
 
   // Fetch lookup tables dynamically from Convex
-  let violationTypesStr = SAMPLE_VIOLATION_TYPES.join(', ');
-  let sectorsStr = 'Various sectors';
-  let enforcementActionTypesStr = 'Various enforcement action types';
-
-  try {
-    // Fetch violation types
-    const violationTypesData = (await convex.query(
-      'violationTypes:getAllViolationTypes' as any
-    )) as any[];
-    if (Array.isArray(violationTypesData)) {
-      const names = violationTypesData
-        .map((vt: any) => vt.name)
-        .filter((n: string) => n && n.trim())
-        .sort();
-      if (names.length > 0) {
-        violationTypesStr = names.join(', ');
-      }
-    }
-
-    // Fetch sectors
-    const sectorsData = (await convex.query(
-      'sectors:getAllSectors' as any
-    )) as any[];
-    if (Array.isArray(sectorsData)) {
-      const names = sectorsData
-        .map((s: any) => s.name)
-        .filter((n: string) => n && n.trim())
-        .sort();
-      if (names.length > 0) {
-        sectorsStr = names.join(', ');
-      }
-    }
-
-    // Fetch enforcement action types
-    const actionTypesData = (await convex.query(
-      'enforcementActionTypes:getAllActionTypes' as any
-    )) as any[];
-    if (Array.isArray(actionTypesData)) {
-      const names = actionTypesData
-        .map((at: any) => at.name)
-        .filter((n: string) => n && n.trim())
-        .sort();
-      if (names.length > 0) {
-        enforcementActionTypesStr = names.join(', ');
-      }
-    }
-  } catch (err) {
-    logger.warn(
-      { err },
-      '[aiChatService] Failed to fetch lookup tables, using defaults'
-    );
-  }
+  // let violationTypesStr = SAMPLE_VIOLATION_TYPES.join(', ');
+  // let sectorsStr = 'Various sectors';
+  // let enforcementActionTypesStr = 'Various enforcement action types';
 
   //console.log(`Sectors: ${sectorsStr}`);
   //console.log(`Violation Types: ${violationTypesStr}`);
@@ -762,7 +713,7 @@ Return ONLY valid JSON with schema:
   "intent": "count|sum|describe|explain|analyze|compare|list",
   "entities": {
     "subjectName": [],              // Populate with company/individual names mentioned in the query else keep this empty list
-    "regulatorName": [],            // Populate with regulator names mentioned in the query else keep this empty list
+    "regulatorName": [],            // Populate with the regulators mentioned in the query else keep this empty list (regulators are the ones who impose the fines)
     "month": [],                    // Populate with month(s) mentioned in the query else keep this empty list
     "year": [],                     // Populate with year(s) mentioned in the query else keep this empty list
     "violationTypes": [],           // Populate with violation types mentioned in the query else keep this empty list
